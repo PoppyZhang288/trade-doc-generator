@@ -105,8 +105,8 @@ def is_yellow_cell(cell) -> bool:
 
 def fill_header_by_label(ws, label_values: dict):
     """
-    Isi header langsung ke sel label (atau sel di sebelahnya / tanda ':')
-    terutama bagian yang di-highlight kuning di template.
+    Isi header langsung ke sel label, tanda ':', atau sel berwarna kuning
+    di baris yang sama (termasuk FREIGHT di kolom H).
     """
     scan_rows = min(ws.max_row, 50)
     for r in range(1, scan_rows + 1):
@@ -119,32 +119,40 @@ def fill_header_by_label(ws, label_values: dict):
             norm = re.sub(r"\s+", " ", raw_text).strip().upper()
             clean_label = norm.rstrip(":").strip()
 
-            # Cek apakah cocok dengan salah satu label header
             for key_label, value in label_values.items():
                 if not value:
                     continue
                 target = key_label.upper()
 
-                # Abaikan jika tidak cocok
                 if clean_label != target and not norm.startswith(target):
                     continue
 
-                # Kasus 1: Sel berisi "INVOICE NO :" / "DATE :" / "SALES CONTRACT NO :" (ada titik dua di sel yg sama)
+                # Kasus 1: Sel berisi ":" (mis. "INVOICE NO :", "DATE :")
                 if ":" in raw_text:
                     prefix = raw_text.split(":", 1)[0]
                     cell.value = f"{prefix}: {value}"
                     break
 
-                # Kasus 2: Label di satu sel (mis. A7="TO"), lalu sel kanan B7/C7 adalah ":"
+                # Kasus 2: Sel di sebelah kanan (c+1 atau c+2) berisi ":"
                 right_1 = ws.cell(row=r, column=c + 1)
                 right_2 = ws.cell(row=r, column=c + 2)
                 if isinstance(right_1.value, str) and right_1.value.strip().startswith(":"):
                     right_1.value = f": {value}"
-                elif isinstance(right_2.value, str) and right_2.value.strip().startswith(":"):
+                    break
+                if isinstance(right_2.value, str) and right_2.value.strip().startswith(":"):
                     right_2.value = f": {value}"
-                elif is_yellow_cell(right_1):
-                    right_1.value = value
-                elif is_yellow_cell(cell):
+                    break
+
+                # Kasus 3: Cari sel kuning di sepanjang baris yang sama (mis. FREIGHT -> H20/H23)
+                found_yellow = False
+                for col_check in range(c + 1, MAX_SCAN_COL + 1):
+                    target_cell = ws.cell(row=r, column=col_check)
+                    if is_yellow_cell(target_cell):
+                        target_cell.value = value
+                        found_yellow = True
+                        break
+
+                if not found_yellow and is_yellow_cell(cell):
                     cell.value = f"{raw_text.strip()} {value}"
                 break
 
@@ -254,7 +262,9 @@ def fill_sheet(ws, header_tags: dict, label_values: dict, items: list):
     update_sum_formulas(ws, item_template_row, inserted)
 
 
-def process_multisheet_template(template_file, headers_by_doc: dict, labels_by_doc: dict, items: list) -> bytes:
+def process_multisheet_template(
+    template_file, headers_by_doc: dict, labels_by_doc: dict, items: list
+) -> bytes:
     """Buka 1 file template multi-sheet dan isi tiap sheet."""
     wb = openpyxl.load_workbook(template_file)
 
@@ -289,7 +299,11 @@ with col_up2:
         type=["xlsx"],
     )
 
-doc_prefix = st.text_input("Prefix Nama File Output", value="MAHEERA344AB")
+output_filename_input = st.text_input(
+    "Nama File Output (tanpa .xlsx)",
+    value="",
+    placeholder="Contoh: INV_BAOSHUO_DEC2026",
+)
 
 st.subheader("3. Edit Informasi Header per Dokumen")
 tab_inv, tab_sc, tab_pl, tab_po, tab_quot = st.tabs(
@@ -355,6 +369,11 @@ if st.button(
     type="primary",
     disabled=not (simple_doc_file and template_file),
 ):
+    clean_name = output_filename_input.strip()
+    if not clean_name:
+        st.warning("Silakan isi Nama File Output terlebih dahulu.")
+        st.stop()
+
     try:
         items = read_simple_doc(simple_doc_file)
         if not items:
@@ -403,7 +422,6 @@ if st.button(
             },
         }
 
-        # Pemetaan label teks asli di template (termasuk typo "ADRESS")
         labels_by_doc = {
             "INVOICE": {
                 "TO": inv_to,
@@ -457,7 +475,9 @@ if st.button(
             template_file, headers_by_doc, labels_by_doc, items
         )
 
-        output_name = f"{doc_prefix}_TRADE_DOCS.xlsx"
+        output_name = (
+            clean_name if clean_name.lower().endswith(".xlsx") else f"{clean_name}.xlsx"
+        )
         st.success(f"Selesai! {len(items)} item dan header berhasil diisikan ke template.")
         st.download_button(
             label="Download Hasil (.xlsx)",
