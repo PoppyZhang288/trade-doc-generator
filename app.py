@@ -5,7 +5,6 @@ from datetime import date
 
 import openpyxl
 import streamlit as st
-from openpyxl.utils import get_column_letter
 
 st.set_page_config(
     page_title="Trade Doc Generator",
@@ -14,7 +13,6 @@ st.set_page_config(
 )
 
 # --- 1. DAFTAR TAG PLACEHOLDER UNTUK BARIS ITEM ---
-# Ketik tag ini di 1 baris contoh pada masing-masing sheet (INV, SC, PL, dll.)
 ITEM_TAGS = {
     "{{ITEM_NO}}": "no",
     "{{NOS}}": "nos",
@@ -33,9 +31,24 @@ ITEM_TAGS = {
     "{{TOTAL_VOLUME}}": "total_volume",
 }
 
-# Batas maksimum kolom yang dipindai per sheet (mencegah hang di sheet SC yang punya 16.384 kolom)
 MAX_SCAN_COL = 25
 MAX_SCAN_ROW = 100
+
+
+def detect_doc_type(sheet_name: str) -> str:
+    """Kenali jenis dokumen dari nama sheet di template."""
+    name = sheet_name.strip().upper()
+    if "INV" in name or "INVOICE" in name:
+        return "INVOICE"
+    if "SC" in name or "SALES CONTRACT" in name:
+        return "SC"
+    if "PL" in name or "PACKING" in name:
+        return "PL"
+    if "PO" in name or "PURCHASE" in name:
+        return "PO"
+    if "QUOT" in name or "RFQ" in name:
+        return "QUOTATION"
+    return "INVOICE"
 
 
 def read_simple_doc(uploaded_file, sheet_name: str = "PIPL货运专用", start_row: int = 2):
@@ -49,7 +62,6 @@ def read_simple_doc(uploaded_file, sheet_name: str = "PIPL货运专用", start_r
     items = []
     idx = 1
     for row in range(start_row, ws.max_row + 1):
-        # Contoh mapping kolom (SESUAIKAN dengan file Simple Doc kamu)
         sku = ws.cell(row=row, column=1).value            # A
         description = ws.cell(row=row, column=2).value    # B
         qty = ws.cell(row=row, column=3).value            # C
@@ -101,10 +113,7 @@ def shift_formula_row(formula: str, old_row: int, new_row: int) -> str:
 
 
 def update_sum_formulas(ws, item_start_row: int, inserted_count: int):
-    """
-    Perbarui rentang rumus SUM(...) yang mulai dari baris item_start_row.
-    Contoh: =SUM(H14:H18) menjadi =SUM(H14:H23) jika baris bertambah.
-    """
+    """Perbarui rentang rumus SUM(...) yang mulai dari baris item_start_row."""
     if inserted_count <= 0:
         return
 
@@ -131,15 +140,10 @@ def update_sum_formulas(ws, item_start_row: int, inserted_count: int):
             ws.cell(row=r, column=c).value = sum_pattern.sub(replacer, val)
 
 
-def fill_sheet(ws, meta: dict, items: list):
+def fill_sheet(ws, header_map: dict, items: list):
     """Isi header tag & baris item pada satu sheet."""
-    header_map = {
-        "{{DOC_NO}}": meta["doc_no"],
-        "{{DOC_DATE}}": meta["doc_date"],
-    }
-
     item_template_row = None
-    item_col_map = {}  # {col_idx: item_key}
+    item_col_map = {}
 
     scan_rows = min(ws.max_row, MAX_SCAN_ROW)
     for row in ws.iter_rows(min_row=1, max_row=scan_rows, max_col=MAX_SCAN_COL):
@@ -148,7 +152,7 @@ def fill_sheet(ws, meta: dict, items: list):
                 continue
 
             val = cell.value
-            # 1. Ganti tag header
+            # 1. Ganti tag header sesuai menu yang diedit user
             for tag, replacement in header_map.items():
                 if tag in val:
                     val = val.replace(tag, str(replacement))
@@ -160,11 +164,9 @@ def fill_sheet(ws, meta: dict, items: list):
                     item_template_row = cell.row
                     item_col_map[cell.column] = key
 
-    # Jika sheet tidak punya tag item, cukup selesai setelah ganti header
     if not item_template_row or not items:
         return
 
-    # Simpan rumus bawaan di baris template (misal: =G14*F14) sebelum digandakan
     row_formulas = {}
     for col in range(1, MAX_SCAN_COL + 1):
         val = ws.cell(row=item_template_row, column=col).value
@@ -175,7 +177,6 @@ def fill_sheet(ws, meta: dict, items: list):
     if inserted > 0:
         ws.insert_rows(item_template_row + 1, amount=inserted)
 
-    # Isi seluruh baris item
     for i, item in enumerate(items):
         target_row = item_template_row + i
         for col in range(1, MAX_SCAN_COL + 1):
@@ -192,16 +193,17 @@ def fill_sheet(ws, meta: dict, items: list):
                     row_formulas[col], item_template_row, target_row
                 )
 
-    # Perbarui rumus SUM di bawah tabel
     update_sum_formulas(ws, item_template_row, inserted)
 
 
-def process_multisheet_template(template_file, meta: dict, items: list) -> bytes:
-    """Buka 1 file template multi-sheet (INV, SC, PL, dll.) dan isi semuanya sekaligus."""
+def process_multisheet_template(template_file, headers_by_doc: dict, items: list) -> bytes:
+    """Buka 1 file template multi-sheet dan isi tiap sheet dengan header & item masing-masing."""
     wb = openpyxl.load_workbook(template_file)
 
     for ws in wb.worksheets:
-        fill_sheet(ws, meta, items)
+        doc_type = detect_doc_type(ws.title)
+        header_map = headers_by_doc.get(doc_type, {})
+        fill_sheet(ws, header_map, items)
 
     output = io.BytesIO()
     wb.save(output)
@@ -210,10 +212,10 @@ def process_multisheet_template(template_file, meta: dict, items: list) -> bytes
 
 
 # --- UI STREAMLIT ---
-st.title("Trade Doc Generator (Multi-Sheet)")
+st.title("Trade Doc Generator")
 st.caption(
-    "Upload 1 file Simple Doc final dan 1 file template Excel multi-sheet (misalnya berisi `INV`, `SC`, `PL`). "
-    "Semua sheet yang memiliki tag `{{...}}` akan terisi otomatis."
+    "Upload file Simple Doc final dan template multi-sheet (.xlsx), edit header per dokumen di bawah, "
+    "lalu klik Generate."
 )
 
 col_up1, col_up2 = st.columns(2)
@@ -228,21 +230,81 @@ with col_up2:
         type=["xlsx"],
     )
 
-col1, col2, col3 = st.columns(3)
-with col1:
-    doc_prefix = st.text_input("Prefix Nama File Output", value="MAHEERA344AB")
-with col2:
-    doc_no = st.text_input("Nomor Dokumen ({{DOC_NO}})", value="")
-with col3:
-    doc_date = st.date_input("Tanggal Dokumen ({{DOC_DATE}})", value=date.today())
+doc_prefix = st.text_input("Prefix Nama File Output", value="MAHEERA344AB")
 
-with st.expander("Lihat daftar tag {{...}} yang bisa dipakai di template"):
+st.subheader("3. Edit Informasi Header per Dokumen")
+tab_inv, tab_sc, tab_pl, tab_po, tab_quot = st.tabs(
+    ["INVOICE", "SC", "PL", "PO", "QUOTATION"]
+)
+
+with tab_inv:
+    c1, c2 = st.columns(2)
+    with c1:
+        inv_to = st.text_input("TO", key="inv_to")
+        inv_address = st.text_area("ADDRESS", key="inv_address", height=80)
+        inv_freight = st.text_input("FREIGHT", key="inv_freight")
+    with c2:
+        inv_no = st.text_input("INVOICE NO", key="inv_no")
+        inv_date = st.date_input("DATE", value=date.today(), key="inv_date")
+        inv_container_no = st.text_input("CONTAINER NO", key="inv_container_no")
+        inv_pol = st.text_input("PORT OF LOADING", key="inv_pol")
+
+with tab_sc:
+    c1, c2 = st.columns(2)
+    with c1:
+        sc_to = st.text_input("TO", key="sc_to")
+        sc_address = st.text_area("ADDRESS", key="sc_address", height=80)
+    with c2:
+        sc_no = st.text_input("SC NO", key="sc_no")
+        sc_date = st.date_input("DATE", value=date.today(), key="sc_date")
+        sc_freight = st.text_input("FREIGHT", key="sc_freight")
+        sc_pol = st.text_input("PORT OF LOADING", key="sc_pol")
+
+with tab_pl:
+    c1, c2 = st.columns(2)
+    with c1:
+        pl_to = st.text_input("TO", key="pl_to")
+        pl_address = st.text_area("ADDRESS", key="pl_address", height=80)
+    with c2:
+        pl_no = st.text_input("PACKING LIST NO", key="pl_no")
+        pl_date = st.date_input("DATE", value=date.today(), key="pl_date")
+        pl_container_no = st.text_input("CONTAINER NO", key="pl_container_no")
+
+with tab_po:
+    c1, c2 = st.columns(2)
+    with c1:
+        po_supplier = st.text_input("SUPPLIER", key="po_supplier")
+        po_address = st.text_area("ADDRESS", key="po_address", height=80)
+    with c2:
+        po_no = st.text_input("PO NO", key="po_no")
+        po_date = st.date_input("DATE", value=date.today(), key="po_date")
+        po_freight = st.text_input("FREIGHT", key="po_freight")
+
+with tab_quot:
+    c1, c2 = st.columns(2)
+    with c1:
+        quot_to = st.text_input("To Company", key="quot_to")
+        quot_address = st.text_area("Address", key="quot_address", height=80)
+        quot_attention = st.text_input("Attention", key="quot_attention")
+    with c2:
+        quot_rfq_no = st.text_input("RFQ No", key="quot_rfq_no")
+        quot_date = st.date_input("Date", value=date.today(), key="quot_date")
+        quot_freight = st.text_input("Freight", key="quot_freight")
+
+with st.expander("Lihat daftar tag {{...}} untuk dipasang di file template Excel"):
     st.markdown(
         """
-        - **Header:** `{{DOC_NO}}`, `{{DOC_DATE}}`
-        - **Baris Item:** `{{ITEM_NO}}`, `{{NOS}}`, `{{SKU}}`, `{{SUPPLIER_CODE}}`, `{{DESCRIPTION}}`,
-          `{{QTY_CTN}}`, `{{CTN}}`, `{{QTY}}`, `{{PRICE}}`, `{{WEIGHT_CTN}}`, `{{TOTAL_WEIGHT}}`,
-          `{{L}}`, `{{W}}`, `{{H}}`, `{{TOTAL_VOLUME}}`
+        **Tag Header per Sheet:**
+        - **INVOICE:** `{{TO}}`, `{{ADDRESS}}`, `{{INVOICE_NO}}`, `{{DATE}}`, `{{CONTAINER_NO}}`, `{{FREIGHT}}`, `{{PORT_OF_LOADING}}`
+        - **SC:** `{{TO}}`, `{{ADDRESS}}`, `{{SC_NO}}`, `{{DATE}}`, `{{FREIGHT}}`, `{{PORT_OF_LOADING}}`
+        - **PL:** `{{TO}}`, `{{ADDRESS}}`, `{{PACKING_LIST_NO}}`, `{{DATE}}`, `{{CONTAINER_NO}}`
+        - **PO:** `{{SUPPLIER}}`, `{{ADDRESS}}`, `{{PO_NO}}`, `{{DATE}}`, `{{FREIGHT}}`
+        - **QUOTATION:** `{{TO_COMPANY}}`, `{{ADDRESS}}`, `{{ATTENTION}}`, `{{RFQ_NO}}`, `{{DATE}}`, `{{FREIGHT}}`
+
+        **Tag Baris Item (otomatis dari Simple Doc final):**
+        `{{ITEM_NO}}`, `{{NOS}}`, `{{SKU}}`, `{{SUPPLIER_CODE}}`, `{{DESCRIPTION}}`,
+        `{{QTY_CTN}}`, `{{CTN}}`, `{{QTY}}`, `{{PRICE}}`, `{{WEIGHT_CTN}}`,
+        `{{TOTAL_WEIGHT}}`, `{{L}}`, `{{W}}`, `{{H}}`, `{{TOTAL_VOLUME}}`
         """
     )
 
@@ -257,16 +319,53 @@ if st.button(
             st.warning("Tidak ada data item yang terbaca dari file Simple Doc final.")
             st.stop()
 
-        meta = {
-            "doc_no": doc_no or doc_prefix,
-            "doc_date": doc_date.strftime("%Y-%m-%d"),
+        headers_by_doc = {
+            "INVOICE": {
+                "{{TO}}": inv_to,
+                "{{ADDRESS}}": inv_address,
+                "{{INVOICE_NO}}": inv_no,
+                "{{DATE}}": inv_date.strftime("%Y-%m-%d"),
+                "{{CONTAINER_NO}}": inv_container_no,
+                "{{FREIGHT}}": inv_freight,
+                "{{PORT_OF_LOADING}}": inv_pol,
+            },
+            "SC": {
+                "{{TO}}": sc_to,
+                "{{ADDRESS}}": sc_address,
+                "{{SC_NO}}": sc_no,
+                "{{DATE}}": sc_date.strftime("%Y-%m-%d"),
+                "{{FREIGHT}}": sc_freight,
+                "{{PORT_OF_LOADING}}": sc_pol,
+            },
+            "PL": {
+                "{{TO}}": pl_to,
+                "{{ADDRESS}}": pl_address,
+                "{{PACKING_LIST_NO}}": pl_no,
+                "{{DATE}}": pl_date.strftime("%Y-%m-%d"),
+                "{{CONTAINER_NO}}": pl_container_no,
+            },
+            "PO": {
+                "{{SUPPLIER}}": po_supplier,
+                "{{ADDRESS}}": po_address,
+                "{{PO_NO}}": po_no,
+                "{{DATE}}": po_date.strftime("%Y-%m-%d"),
+                "{{FREIGHT}}": po_freight,
+            },
+            "QUOTATION": {
+                "{{TO_COMPANY}}": quot_to,
+                "{{ADDRESS}}": quot_address,
+                "{{ATTENTION}}": quot_attention,
+                "{{RFQ_NO}}": quot_rfq_no,
+                "{{DATE}}": quot_date.strftime("%Y-%m-%d"),
+                "{{FREIGHT}}": quot_freight,
+            },
         }
 
         template_file.seek(0)
-        result_bytes = process_multisheet_template(template_file, meta, items)
+        result_bytes = process_multisheet_template(template_file, headers_by_doc, items)
 
-        output_name = f"{doc_prefix}_INV_SC_PL.xlsx"
-        st.success(f"Selesai! {len(items)} item berhasil diisikan ke seluruh sheet di template.")
+        output_name = f"{doc_prefix}_TRADE_DOCS.xlsx"
+        st.success(f"Selesai! {len(items)} item dan semua header berhasil diisikan.")
         st.download_button(
             label="Download Hasil (.xlsx)",
             data=result_bytes,
