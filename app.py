@@ -12,7 +12,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# --- 1. DAFTAR TAG PLACEHOLDER UNTUK BARIS ITEM ---
 ITEM_TAGS = {
     "{{ITEM_NO}}": "no",
     "{{NOS}}": "nos",
@@ -94,6 +93,62 @@ def read_simple_doc(uploaded_file, sheet_name: str = "PIPL货运专用", start_r
     return items
 
 
+def is_yellow_cell(cell) -> bool:
+    """Deteksi apakah sel berwarna kuning (FFFFFF00)."""
+    fill = cell.fill
+    if not fill or not fill.fill_type or not fill.fgColor:
+        return False
+    if fill.fgColor.type == "rgb" and fill.fgColor.rgb:
+        return fill.fgColor.rgb.upper().endswith("FFFF00")
+    return False
+
+
+def fill_header_by_label(ws, label_values: dict):
+    """
+    Isi header langsung ke sel label (atau sel di sebelahnya / tanda ':')
+    terutama bagian yang di-highlight kuning di template.
+    """
+    scan_rows = min(ws.max_row, 50)
+    for r in range(1, scan_rows + 1):
+        for c in range(1, MAX_SCAN_COL + 1):
+            cell = ws.cell(row=r, column=c)
+            if not isinstance(cell.value, str):
+                continue
+
+            raw_text = cell.value
+            norm = re.sub(r"\s+", " ", raw_text).strip().upper()
+            clean_label = norm.rstrip(":").strip()
+
+            # Cek apakah cocok dengan salah satu label header
+            for key_label, value in label_values.items():
+                if not value:
+                    continue
+                target = key_label.upper()
+
+                # Abaikan jika tidak cocok
+                if clean_label != target and not norm.startswith(target):
+                    continue
+
+                # Kasus 1: Sel berisi "INVOICE NO :" / "DATE :" / "SALES CONTRACT NO :" (ada titik dua di sel yg sama)
+                if ":" in raw_text:
+                    prefix = raw_text.split(":", 1)[0]
+                    cell.value = f"{prefix}: {value}"
+                    break
+
+                # Kasus 2: Label di satu sel (mis. A7="TO"), lalu sel kanan B7/C7 adalah ":"
+                right_1 = ws.cell(row=r, column=c + 1)
+                right_2 = ws.cell(row=r, column=c + 2)
+                if isinstance(right_1.value, str) and right_1.value.strip().startswith(":"):
+                    right_1.value = f": {value}"
+                elif isinstance(right_2.value, str) and right_2.value.strip().startswith(":"):
+                    right_2.value = f": {value}"
+                elif is_yellow_cell(right_1):
+                    right_1.value = value
+                elif is_yellow_cell(cell):
+                    cell.value = f"{raw_text.strip()} {value}"
+                break
+
+
 def copy_cell_style(source_cell, target_cell):
     """Salin font, border, fill, alignment, dan number format ke baris baru."""
     if source_cell.has_style:
@@ -140,8 +195,11 @@ def update_sum_formulas(ws, item_start_row: int, inserted_count: int):
             ws.cell(row=r, column=c).value = sum_pattern.sub(replacer, val)
 
 
-def fill_sheet(ws, header_map: dict, items: list):
-    """Isi header tag & baris item pada satu sheet."""
+def fill_sheet(ws, header_tags: dict, label_values: dict, items: list):
+    """Isi header (via label/bagian kuning & tag {{...}}) dan baris item."""
+    # 1. Isi header berbasis label/bagian kuning
+    fill_header_by_label(ws, label_values)
+
     item_template_row = None
     item_col_map = {}
 
@@ -152,13 +210,13 @@ def fill_sheet(ws, header_map: dict, items: list):
                 continue
 
             val = cell.value
-            # 1. Ganti tag header sesuai menu yang diedit user
-            for tag, replacement in header_map.items():
+            # 2. Tetap dukung tag {{...}} jika ada
+            for tag, replacement in header_tags.items():
                 if tag in val:
                     val = val.replace(tag, str(replacement))
             cell.value = val
 
-            # 2. Deteksi baris item dari tag
+            # 3. Deteksi baris item dari tag {{...}}
             for tag, key in ITEM_TAGS.items():
                 if tag in val:
                     item_template_row = cell.row
@@ -196,14 +254,15 @@ def fill_sheet(ws, header_map: dict, items: list):
     update_sum_formulas(ws, item_template_row, inserted)
 
 
-def process_multisheet_template(template_file, headers_by_doc: dict, items: list) -> bytes:
-    """Buka 1 file template multi-sheet dan isi tiap sheet dengan header & item masing-masing."""
+def process_multisheet_template(template_file, headers_by_doc: dict, labels_by_doc: dict, items: list) -> bytes:
+    """Buka 1 file template multi-sheet dan isi tiap sheet."""
     wb = openpyxl.load_workbook(template_file)
 
     for ws in wb.worksheets:
         doc_type = detect_doc_type(ws.title)
-        header_map = headers_by_doc.get(doc_type, {})
-        fill_sheet(ws, header_map, items)
+        header_tags = headers_by_doc.get(doc_type, {})
+        label_values = labels_by_doc.get(doc_type, {})
+        fill_sheet(ws, header_tags, label_values, items)
 
     output = io.BytesIO()
     wb.save(output)
@@ -214,8 +273,8 @@ def process_multisheet_template(template_file, headers_by_doc: dict, items: list
 # --- UI STREAMLIT ---
 st.title("Trade Doc Generator")
 st.caption(
-    "Upload file Simple Doc final dan template multi-sheet (.xlsx), edit header per dokumen di bawah, "
-    "lalu klik Generate."
+    "Upload file Simple Doc final dan template multi-sheet (.xlsx). "
+    "Isian menu di bawah otomatis masuk ke bagian kuning/label pada template."
 )
 
 col_up1, col_up2 = st.columns(2)
@@ -291,23 +350,6 @@ with tab_quot:
         quot_date = st.date_input("Date", value=date.today(), key="quot_date")
         quot_freight = st.text_input("Freight", key="quot_freight")
 
-with st.expander("Lihat daftar tag {{...}} untuk dipasang di file template Excel"):
-    st.markdown(
-        """
-        **Tag Header per Sheet:**
-        - **INVOICE:** `{{TO}}`, `{{ADDRESS}}`, `{{INVOICE_NO}}`, `{{DATE}}`, `{{CONTAINER_NO}}`, `{{FREIGHT}}`, `{{PORT_OF_LOADING}}`
-        - **SC:** `{{TO}}`, `{{ADDRESS}}`, `{{SC_NO}}`, `{{DATE}}`, `{{FREIGHT}}`, `{{PORT_OF_LOADING}}`
-        - **PL:** `{{TO}}`, `{{ADDRESS}}`, `{{PACKING_LIST_NO}}`, `{{DATE}}`, `{{CONTAINER_NO}}`
-        - **PO:** `{{SUPPLIER}}`, `{{ADDRESS}}`, `{{PO_NO}}`, `{{DATE}}`, `{{FREIGHT}}`
-        - **QUOTATION:** `{{TO_COMPANY}}`, `{{ADDRESS}}`, `{{ATTENTION}}`, `{{RFQ_NO}}`, `{{DATE}}`, `{{FREIGHT}}`
-
-        **Tag Baris Item (otomatis dari Simple Doc final):**
-        `{{ITEM_NO}}`, `{{NOS}}`, `{{SKU}}`, `{{SUPPLIER_CODE}}`, `{{DESCRIPTION}}`,
-        `{{QTY_CTN}}`, `{{CTN}}`, `{{QTY}}`, `{{PRICE}}`, `{{WEIGHT_CTN}}`,
-        `{{TOTAL_WEIGHT}}`, `{{L}}`, `{{W}}`, `{{H}}`, `{{TOTAL_VOLUME}}`
-        """
-    )
-
 if st.button(
     "Generate Dokumen",
     type="primary",
@@ -361,11 +403,62 @@ if st.button(
             },
         }
 
+        # Pemetaan label teks asli di template (termasuk typo "ADRESS")
+        labels_by_doc = {
+            "INVOICE": {
+                "TO": inv_to,
+                "ADRESS": inv_address,
+                "ADDRESS": inv_address,
+                "INVOICE NO": inv_no,
+                "DATE": inv_date.strftime("%Y-%m-%d"),
+                "CONTAINER NO": inv_container_no,
+                "FREIGHT": inv_freight,
+                "PORT OF LOADING": inv_pol,
+            },
+            "SC": {
+                "TO": sc_to,
+                "ADRESS": sc_address,
+                "ADDRESS": sc_address,
+                "SALES CONTRACT NO": sc_no,
+                "SC NO": sc_no,
+                "DATE": sc_date.strftime("%Y-%m-%d"),
+                "FREIGHT": sc_freight,
+                "PORT OF LOADING": sc_pol,
+            },
+            "PL": {
+                "TO": pl_to,
+                "ADRESS": pl_address,
+                "ADDRESS": pl_address,
+                "PACKING LIST NO": pl_no,
+                "DATE": pl_date.strftime("%Y-%m-%d"),
+                "CONTAINER NO": pl_container_no,
+            },
+            "PO": {
+                "SUPPLIER": po_supplier,
+                "ADRESS": po_address,
+                "ADDRESS": po_address,
+                "PO NO": po_no,
+                "DATE": po_date.strftime("%Y-%m-%d"),
+                "FREIGHT": po_freight,
+            },
+            "QUOTATION": {
+                "TO COMPANY": quot_to,
+                "ADRESS": quot_address,
+                "ADDRESS": quot_address,
+                "ATTENTION": quot_attention,
+                "RFQ NO": quot_rfq_no,
+                "DATE": quot_date.strftime("%Y-%m-%d"),
+                "FREIGHT": quot_freight,
+            },
+        }
+
         template_file.seek(0)
-        result_bytes = process_multisheet_template(template_file, headers_by_doc, items)
+        result_bytes = process_multisheet_template(
+            template_file, headers_by_doc, labels_by_doc, items
+        )
 
         output_name = f"{doc_prefix}_TRADE_DOCS.xlsx"
-        st.success(f"Selesai! {len(items)} item dan semua header berhasil diisikan.")
+        st.success(f"Selesai! {len(items)} item dan header berhasil diisikan ke template.")
         st.download_button(
             label="Download Hasil (.xlsx)",
             data=result_bytes,
